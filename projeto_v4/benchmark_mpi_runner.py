@@ -27,7 +27,7 @@ CHUNK_FUNCS = {
 }
 
 
-def executar_filtro_paralelo(img_array, filtro_func, comm):
+def executar_filtro_paralelo(img_array, filtro_func, comm, layout):
     """Aplica filtro em paralelo e retorna tempo medido no rank 0."""
     rank = comm.Get_rank()
     size = comm.Get_size()
@@ -47,6 +47,8 @@ def executar_filtro_paralelo(img_array, filtro_func, comm):
     tem_acima = (halo_inicio < inicio)
     tem_abaixo = (halo_fim > fim)
 
+    counts, displs, recv_buf = layout
+
     # Barreira para sincronizar antes de medir
     comm.Barrier()
     t0 = time.perf_counter()
@@ -55,12 +57,34 @@ def executar_filtro_paralelo(img_array, filtro_func, comm):
 
     offset_local = inicio - halo_inicio
     resultado_local = chunk_filtrado[offset_local:offset_local + (fim - inicio)]
+    resultado_local = np.ascontiguousarray(resultado_local, dtype=np.uint8)
 
-    resultados = comm.gather(resultado_local, root=0)
+    # Gatherv: buffer NumPy direto (sem pickle) — suporta chunks de tamanhos diferentes
+    comm.Gatherv(
+        resultado_local,
+        [recv_buf, counts, displs, MPI.UNSIGNED_CHAR] if rank == 0 else None,
+        root=0,
+    )
 
     t1 = time.perf_counter()
 
     return t1 - t0 if rank == 0 else None
+
+
+def montar_layout_gatherv(shape, size, rank):
+    """Pré-calcula counts/displs e aloca buffer de recepção para Gatherv."""
+    altura, largura, canais = shape
+    linhas_por_proc = altura // size
+    resto = altura % size
+    linhas_por_rank = np.array(
+        [linhas_por_proc + (1 if r < resto else 0) for r in range(size)],
+        dtype=np.int32,
+    )
+    counts = (linhas_por_rank * largura * canais).astype(np.int32)
+    displs = np.zeros(size, dtype=np.int32)
+    displs[1:] = np.cumsum(counts[:-1])
+    recv_buf = np.empty(shape, dtype=np.uint8) if rank == 0 else None
+    return counts, displs, recv_buf
 
 
 def main():
@@ -96,9 +120,12 @@ def main():
     # Bcast maiúsculo: buffer numpy direto, sem pickle — requisito da atividade
     comm.Bcast(img_array, root=0)
 
+    # Pré-calcula layout do Gatherv (counts/displs/buffer) uma única vez
+    layout = montar_layout_gatherv(img_array.shape, comm.Get_size(), rank)
+
     tempos = []
     for _ in range(repeticoes):
-        tempo = executar_filtro_paralelo(img_array, filtro_func, comm)
+        tempo = executar_filtro_paralelo(img_array, filtro_func, comm, layout)
         if tempo is not None:
             tempos.append(tempo)
 

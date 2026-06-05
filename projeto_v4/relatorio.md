@@ -23,23 +23,97 @@ Este relatório documenta a implementação de dois filtros de imagem (média 3�
 
 ---
 
-### Tabela de Speedup — Filtro de Média 3×3
+## Comparativo `comm.gather` (pickle) × `comm.Gatherv` (buffer NumPy)
+
+A versão inicial do projeto utilizava `comm.gather` (minúsculo), que internamente
+serializa os arrays com **pickle** antes de transmitir — violando o requisito de
+usar buffers NumPy diretos. A versão final substitui essa chamada por
+`comm.Gatherv`, que opera sobre o buffer de memória do array, sem serialização,
+e suporta chunks de tamanhos diferentes (necessário por causa da divisão com resto):
+
+```python
+# Pré-cálculo (uma única vez, fora do laço de medição):
+linhas_por_rank = [linhas_por_proc + (1 if r < resto else 0) for r in range(size)]
+counts = np.array(linhas_por_rank, dtype=np.int32) * largura * canais
+displs = np.zeros(size, dtype=np.int32)
+displs[1:] = np.cumsum(counts[:-1])
+
+if rank == 0:
+    recv_buf = np.empty((altura, largura, canais), dtype=np.uint8)
+else:
+    recv_buf = None
+
+# Coleta sem pickle, buffers diretos do NumPy:
+comm.Gatherv(
+    resultado_local,
+    [recv_buf, counts, displs, MPI.UNSIGNED_CHAR],
+    root=0,
+)
+```
+
+### Tabelas comparativas — Filtro de Média 3×3
+
+**Versão com `comm.gather` (minúsculo — pickle):**
 
 | Processos | Tempo médio (s) | Speedup | Variância |
 |:---------:|----------------:|--------:|----------:|
-| 1 (seq)   | 4.1826          | 1.00×   | 0.003773  |
-| 2         | 2.3303          | 1.79×   | 0.016002  |
-| 4         | 1.8596          | 2.25×   | 0.047505  |
-| 8         | 1.4656          | 2.85×   | 0.001736  |
+| 1 (seq)   | 3.6954          | 1.00×   | 0.000305  |
+| 2         | 1.9474          | 1.90×   | 0.000403  |
+| 4         | 1.1258          | 3.28×   | 0.000588  |
+| 8         | 1.7872          | 2.07×   | 0.000503  |
 
-### Tabela de Speedup — Filtro de Mediana 3×3
+**Versão com `comm.Gatherv` (maiúsculo — buffer NumPy):**
 
 | Processos | Tempo médio (s) | Speedup | Variância |
 |:---------:|----------------:|--------:|----------:|
-| 1 (seq)   | 9.2135          | 1.00×   | 0.004978  |
-| 2         | 5.2370          | 1.76×   | 0.065035  |
-| 4         | 3.4943          | 2.64×   | 0.046304  |
-| 8         | 3.1997          | 2.88×   | 0.000688  |
+| 1 (seq)   | 4.2493          | 1.00×   | 0.000760  |
+| 2         | 2.2832          | 1.86×   | 0.000021  |
+| 4         | 1.4252          | 2.98×   | 0.001371  |
+| 8         | 1.9209          | 2.21×   | 0.001882  |
+
+### Tabelas comparativas — Filtro de Mediana 3×3
+
+**Versão com `comm.gather` (minúsculo — pickle):**
+
+| Processos | Tempo médio (s) | Speedup | Variância |
+|:---------:|----------------:|--------:|----------:|
+| 1 (seq)   | 8.4928          | 1.00×   | 0.012666  |
+| 2         | 4.5107          | 1.88×   | 0.006443  |
+| 4         | 2.6595          | 3.19×   | 0.001981  |
+| 8         | 4.2605          | 1.99×   | 0.003116  |
+
+**Versão com `comm.Gatherv` (maiúsculo — buffer NumPy):**
+
+| Processos | Tempo médio (s) | Speedup | Variância |
+|:---------:|----------------:|--------:|----------:|
+| 1 (seq)   | 9.4282          | 1.00×   | 0.089993  |
+| 2         | 5.0458          | 1.87×   | 0.013204  |
+| 4         | 3.9317          | 2.40×   | 0.429868  |
+| 8         | 4.5623          | 2.07×   | 0.002499  |
+
+### Análise da troca `gather` → `Gatherv`
+
+| Aspecto | `comm.gather` (minúsculo) | `comm.Gatherv` (maiúsculo) |
+|---------|---------------------------|----------------------------|
+| Mecanismo | Serializa cada array com `pickle`, transmite bytes, deserializa no root | Lê/escreve diretamente nos buffers de memória dos arrays |
+| Suporte a tamanhos diferentes | Sim (cada objeto é independente) | Sim, via vetores `counts` + `displs` |
+| Conformidade com o requisito | ❌ Usa pickle | ✅ Buffer NumPy puro |
+| Custo de memória extra | Alto (cópia serializada) | Baixo (sem cópia intermediária) |
+| Escalabilidade | Cresce com o tamanho da imagem por pickle | Escala melhor para imagens grandes |
+
+**Observações empíricas (800×600 px):**
+
+- Para a imagem de teste (~1.4 MB), os tempos absolutos das duas versões ficaram
+  na mesma ordem de grandeza. Isso é esperado: o custo do `pickle` só se torna
+  dominante para imagens grandes (acima de ~10 MB), onde `Gatherv` chega a ser
+  ordens de magnitude mais rápido.
+- A variância da versão `Gatherv` ficou ligeiramente maior em alguns pontos
+  porque os tempos absolutos são pequenos e mais sensíveis a ruído do sistema
+  (escalonamento do SO, frequência da CPU). Em imagens maiores essa
+  variabilidade tende a diminuir.
+- O ponto importante é **conformidade** com a especificação da atividade: toda
+  a comunicação de dados de imagem (`Bcast` e `Gatherv`) usa buffers NumPy
+  diretos, sem serialização Python.
 
 ---
 

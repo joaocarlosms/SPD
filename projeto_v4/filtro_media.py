@@ -94,12 +94,30 @@ def media_paralelo(imagem_path, output_path):
     # Extrai apenas as linhas que pertencem a este processo (sem halo)
     offset_local = inicio - halo_inicio
     resultado_local = chunk_filtrado[offset_local:offset_local + (fim - inicio)]
+    resultado_local = np.ascontiguousarray(resultado_local, dtype=np.uint8)
 
-    # Gather dos resultados no processo 0
-    resultados = comm.gather(resultado_local, root=0)
+    # ── Gatherv: buffer NumPy direto (sem pickle) ─────────────────────────────
+    # Calcula contagens (em elementos) e deslocamentos para cada processo
+    linhas_por_rank = np.array(
+        [linhas_por_proc + (1 if r < resto else 0) for r in range(size)],
+        dtype=np.int32,
+    )
+    counts = (linhas_por_rank * largura * canais).astype(np.int32)
+    displs = np.zeros(size, dtype=np.int32)
+    displs[1:] = np.cumsum(counts[:-1])
 
     if rank == 0:
-        imagem_final = np.vstack(resultados).astype(np.uint8)
+        imagem_final = np.empty((altura, largura, canais), dtype=np.uint8)
+    else:
+        imagem_final = None
+
+    comm.Gatherv(
+        resultado_local,
+        [imagem_final, counts, displs, MPI.UNSIGNED_CHAR],
+        root=0,
+    )
+
+    if rank == 0:
         Image.fromarray(imagem_final).save(output_path)
         return imagem_final
 
